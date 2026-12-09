@@ -137,16 +137,22 @@ def send(text: str, dry: bool) -> None:
         return
     import requests
     token = os.environ["TELEGRAM_BOT_TOKEN"]
-    chat = os.environ["TELEGRAM_CHAT_ID"]
-    r = requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data={"chat_id": chat, "text": text[:4000], "parse_mode": "HTML",
-              "disable_web_page_preview": "true"},
-        timeout=20,
-    )
-    if not r.ok:
-        print("Telegram error:", r.status_code, r.text, file=sys.stderr)
-        r.raise_for_status()
+    # TELEGRAM_CHAT_ID can hold several chats separated by commas
+    # (e.g. your private chat and a channel: 1084198113,-1002110144918)
+    chats = [c.strip() for c in os.environ["TELEGRAM_CHAT_ID"].split(",") if c.strip()]
+    failed = 0
+    for chat in chats:
+        r = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data={"chat_id": chat, "text": text[:4000], "parse_mode": "HTML",
+                  "disable_web_page_preview": "true"},
+            timeout=20,
+        )
+        if not r.ok:
+            failed += 1
+            print(f"Telegram error for chat {chat}:", r.status_code, r.text, file=sys.stderr)
+    if failed == len(chats):
+        raise RuntimeError("Telegram send failed for every chat")
 
 
 def market_open(now: datetime) -> bool:
