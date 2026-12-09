@@ -135,6 +135,11 @@ ES = [
     (r"PHANTOM RADAR — RECAP", "PHANTOM RADAR — RESUMEN"),
     (r"— (Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d+)",
      lambda m: f"— {ES_DAYS[m[1]]} {m[3]} {ES_MONTHS[m[2]]}"),
+    # preview warnings
+    (r"⚠️ <b>PREVIEW — NY is still open\.</b> This call can change until the 4:00 PM close\. The real Asia brief posts at 5:45 PM\.",
+     "⚠️ <b>VISTA PREVIA — NY sigue abierto.</b> Este sesgo puede cambiar hasta el cierre de las 4:00 PM. El informe real de Asia se publica a las 5:45 PM."),
+    (r"⚠️ <b>PREVIEW — sent outside 7:45–9:30 AM\.</b> Not today's real premarket call\.",
+     "⚠️ <b>VISTA PREVIA — enviado fuera de 7:45–9:30 AM.</b> No es el sesgo real de premercado de hoy."),
     # sections
     (r"1️⃣ HTF bias", "1️⃣ Sesgo HTF"),
     (r"2️⃣ Fibs</b>  \(OTE wick→wick · Manip wick→body\)", "2️⃣ Fibs</b>  (OTE mecha→mecha · Manip mecha→cuerpo)"),
@@ -845,6 +850,8 @@ def morning_text(b: dict, cal, heads, now: datetime, cal_ok: bool = True, heads_
                  asia_grade: dict | None = None) -> str:
     A = {1: "▲", -1: "▼", 0: "◆"}
     L = [f"🌅 <b>PHANTOM RADAR — PREMARKET</b> — {now:%a %b %-d}", ""]
+    if not (MORNING_AT <= now.time() < MORNING_UNTIL):
+        L += ["⚠️ <b>PREVIEW — sent outside 7:45–9:30 AM.</b> Not today's real premarket call.", ""]
     if asia_grade:
         g = asia_grade
         L.append(f"Last night's Asia call ({ARROW[g['bias']]}): " + ("✅ right" if g["right"] else "❌ wrong")
@@ -941,6 +948,9 @@ def morning_text(b: dict, cal, heads, now: datetime, cal_ok: bool = True, heads_
 
 def asia_text(b: dict, cal, heads, now: datetime, cal_ok: bool = True, heads_ok: bool = True) -> str:
     L = [f"🌏 <b>PHANTOM RADAR — ASIA</b> — {now:%a %b %-d}", ""]
+    if now.weekday() < 5 and now.time() < NY_SESSION[1]:
+        L += ["⚠️ <b>PREVIEW — NY is still open.</b> This call can change until the 4:00 PM close. "
+              "The real Asia brief posts at 5:45 PM.", ""]
     L.append(f"<b>ASIA BIAS: {ARROW[b['bias']]}</b>" + ("" if b["bias"] == 0 else " (lean)"))
     L.append(esc(b["why"]))
     if b["targets"]:
