@@ -1,7 +1,9 @@
 """
 PHANTOM RADAR — free MNQ/NQ Telegram bot
-  • 7:45 AM ET  morning brief: bias (Asia/London session model), key levels,
-                today's US news with times, overnight headlines
+  • 7:45 AM ET  premarket brief (Ivan's bias checklist): HTF bias, Asia /
+                London / After-London fibs (-1, -2.5, -4), bias + LH/LL → AH/AL
+                targets, 2+ confluence limit zones, wickless candles, equal
+                highs/lows, today's US news, overnight headlines
   • all day     breaking-news alerts that move NQ (plus huge crypto news)
   • 4:30 PM ET  recap: was the morning bias right, running hit rate
   • 5:45 PM ET  Asia brief (Sun–Thu): bias for the 6–9 PM Asia window from
@@ -53,6 +55,12 @@ RECAP_UNTIL = time(18, 0)
 ASIA_BRIEF_AT = time(17, 45)          # Asia brief, Sun–Thu
 ASIA_BRIEF_UNTIL = time(18, 45)
 ASIA_TRADE = (time(18, 0), time(21, 0))   # your Asia trading window (graded next morning)
+AFTER_LONDON = (time(5, 0), time(9, 30))
+EXT_LEVELS = (1.0, 2.5, 4.0)    # fib extensions -1, -2.5, -4
+MIN_LEG = 15.0                  # NQ points; smaller legs are treated as no leg
+CONF_TOL = 10.0                 # levels this close together count as one confluence zone
+EQ_TOL = 1.0                    # equal highs/lows within this many points
+TICK = 0.25
 CONSOL_RATIO = 0.35             # |close-open| / range below this = consolidation
 MAX_ALERTS_PER_RUN = 5
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state/state.json"))
@@ -269,6 +277,240 @@ def compute_bias(bars, now: datetime) -> dict:
     return res
 
 
+# ───────────────────── premarket checklist (Ivan's model) ─────────────────────
+def get_htf():
+    """1-hour and daily bars (New York time)."""
+    import yfinance as yf
+    t = yf.Ticker(SYMBOL)
+    out = {}
+    for key, period, interval in (("h1", "1mo", "60m"), ("d1", "6mo", "1d")):
+        df = t.history(period=period, interval=interval, prepost=True)
+        if df is None or df.empty:
+            out[key] = []
+            continue
+        if df.index.tz is not None:
+            df = df.tz_convert(NY)
+        out[key] = [{"t": ts.to_pydatetime(), "o": float(r.Open), "h": float(r.High),
+                     "l": float(r.Low), "c": float(r.Close)} for ts, r in df.iterrows()]
+    return out
+
+
+def resample(bars, minutes: int):
+    out, cur, key = [], None, None
+    for b in bars:
+        k = (b["t"].replace(second=0, microsecond=0) - timedelta(minutes=b["t"].minute % minutes))
+        if k != key:
+            if cur:
+                out.append(cur)
+            key, cur = k, {"t": k, "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"]}
+        else:
+            cur["h"] = max(cur["h"], b["h"]); cur["l"] = min(cur["l"], b["l"]); cur["c"] = b["c"]
+    if cur:
+        out.append(cur)
+    return out
+
+
+def trend(bars, n: int = 20) -> int:
+    """+1 if the last close is above its n-bar EMA, -1 if below."""
+    if len(bars) < n:
+        return 0
+    k, ema = 2 / (n + 1), bars[0]["c"]
+    for b in bars[1:]:
+        ema = b["c"] * k + ema * (1 - k)
+    return 1 if bars[-1]["c"] > ema else -1
+
+
+def fib_leg(bars, name: str) -> dict | None:
+    """Fib a session's leg. Low printed first → up leg (fib low to high); high first → down leg.
+    Returns OTE (wick-to-wick) and manipulation (wick-to-body) fibs with -1/-2.5/-4 extensions."""
+    if not bars:
+        return None
+    hi_b = max(bars, key=lambda b: b["h"])
+    lo_b = min(bars, key=lambda b: b["l"])
+    if hi_b["h"] - lo_b["l"] < MIN_LEG:
+        return {"name": name, "dir": 0, "hi": hi_b["h"], "lo": lo_b["l"], "fibs": []}
+    up = lo_b["t"] < hi_b["t"]
+    if up:
+        one = lo_b["l"]
+        zeros = (("OTE", hi_b["h"]), ("Manip", max(hi_b["o"], hi_b["c"])))
+    else:
+        one = hi_b["h"]
+        zeros = (("OTE", lo_b["l"]), ("Manip", min(lo_b["o"], lo_b["c"])))
+    sign = 1 if up else -1
+    fibs = []
+    for kind, zero in zeros:
+        rng = abs(zero - one)
+        if rng < MIN_LEG / 2:
+            continue
+        fibs.append({
+            "kind": kind, "one": one, "zero": zero,
+            "ext": [(f"-{k:g}", zero + sign * k * rng) for k in EXT_LEVELS],
+            "r50": zero - sign * 0.5 * rng, "r618": zero - sign * 0.618 * rng,
+        })
+    return {"name": name, "dir": sign, "hi": hi_b["h"], "lo": lo_b["l"],
+            "t_hi": hi_b["t"], "t_lo": lo_b["t"], "fibs": fibs}
+
+
+def levels_hit(leg: dict, later) -> list[str]:
+    """Which extension levels of a leg were reached by the bars that came after it."""
+    if not leg or not leg["fibs"] or not later:
+        return []
+    hi = max(b["h"] for b in later); lo = min(b["l"] for b in later)
+    hit = []
+    for f in leg["fibs"]:
+        for lab, v in f["ext"]:
+            if (leg["dir"] == 1 and hi >= v) or (leg["dir"] == -1 and lo <= v):
+                hit.append(f"{f['kind']} {lab}")
+    return hit
+
+
+def wickless(h1, now: datetime, last: float):
+    """Unfilled 1H wickless candles (open = low on a green candle, open = high on a red one)."""
+    out = []
+    for i, b in enumerate(h1):
+        if b["t"] >= now - timedelta(hours=1):
+            break
+        lvl = None
+        if b["c"] > b["o"] and b["o"] - b["l"] <= TICK:
+            lvl = b["o"]
+        elif b["c"] < b["o"] and b["h"] - b["o"] <= TICK:
+            lvl = b["o"]
+        if lvl is None:
+            continue
+        rest = h1[i + 1:]
+        if rest and min(x["l"] for x in rest) <= lvl <= max(x["h"] for x in rest):
+            continue  # price has traded back through it — filled
+        out.append(lvl)
+    above = sorted(v for v in out if v > last)[:2]
+    below = sorted((v for v in out if v < last), reverse=True)[:2]
+    return above, below
+
+
+def equal_levels(bars, last: float):
+    """Equal highs / equal lows from 5m swing points."""
+    hs, ls = [], []
+    for i in range(2, len(bars) - 2):
+        w = bars[i - 2:i + 3]
+        if bars[i]["h"] == max(x["h"] for x in w):
+            hs.append(bars[i]["h"])
+        if bars[i]["l"] == min(x["l"] for x in w):
+            ls.append(bars[i]["l"])
+
+    def pairs(vals):
+        vals = sorted(vals); out = []
+        for a, b in zip(vals, vals[1:]):
+            if b - a <= EQ_TOL and not (out and abs(out[-1] - a) <= EQ_TOL):
+                out.append(round((a + b) / 2 / TICK) * TICK)
+        return out
+    eqh = [v for v in pairs(hs) if v > last]
+    eql = [v for v in pairs(ls) if v < last]
+    return sorted(eqh)[:2], sorted(eql, reverse=True)[:2]
+
+
+def confluence_zones(legs, last: float):
+    """Cluster all fib levels not yet reached; zones where 2+ different fibs line up are limit candidates."""
+    pts = []
+    for leg in legs:
+        if not leg:
+            continue
+        for f in leg["fibs"]:
+            for lab, v in f["ext"]:
+                pts.append((v, f"{leg['name']} {f['kind']} {lab}"))
+            pts.append((f["r618"], f"{leg['name']} {f['kind']} 0.618"))
+    zones = []
+    for side in (1, -1):
+        cand = sorted([p for p in pts if (p[0] - last) * side > 2], key=lambda p: p[0] * side)
+        i = 0
+        while i < len(cand):
+            grp = [cand[i]]
+            j = i + 1
+            while j < len(cand) and abs(cand[j][0] - grp[0][0]) <= CONF_TOL:
+                grp.append(cand[j]); j += 1
+            if len({g[1].split(" ")[0] for g in grp}) >= 2:   # 2+ different fibs
+                zones.append({"side": side, "price": sum(g[0] for g in grp) / len(grp),
+                              "labels": [g[1] for g in grp]})
+            i = j
+    up = [z for z in zones if z["side"] == 1][:3]
+    dn = [z for z in zones if z["side"] == -1][:3]
+    return up, dn
+
+
+def premarket(bars, htf, now: datetime) -> dict:
+    today = trading_day(now)
+    y = today - timedelta(days=1)
+    asia_b = window(bars, at(y, ASIA[0]), at(today, ASIA[1]))
+    lon_b = window(bars, at(today, LONDON[0]), at(today, LONDON[1]))
+    aft_b = window(bars, at(today, AFTER_LONDON[0]), now)
+    last = bars[-1]["c"] if bars else None
+    res = {"date": today.isoformat(), "bias": 0, "lean": True, "targets": [], "last": last,
+           "why": "Not enough overnight data yet.", "legs": [], "htf": {}, "taken": [],
+           "zones": ([], []), "wickless": ([], []), "eq": ([], []), "no_trade": False}
+    if not (asia_b and lon_b and last is not None):
+        return res
+
+    asia = fib_leg(asia_b, "Asia")
+    lon = fib_leg(lon_b, "London")
+    aft = fib_leg(aft_b, "After-London") if aft_b else None
+    asia["hit"] = levels_hit(asia, lon_b)
+    lon["hit"] = levels_hit(lon, aft_b)
+    if aft:
+        aft["hit"] = []
+    res["legs"] = [l for l in (asia, lon, aft) if l]
+
+    # 1) HTF bias — daily, 1H, 15m
+    d1, h1 = htf.get("d1", []), htf.get("h1", [])
+    d_done = [b for b in d1 if b["t"].date() < today]
+    res["htf"] = {
+        "D": (1 if d_done[-1]["c"] > d_done[-1]["o"] else -1) if d_done else 0,
+        "1H": trend([b for b in h1 if b["t"] <= now]),
+        "15m": trend(resample(bars, 15)),
+    }
+
+    # 2) Bias: After-London fib decides; London fib is the fallback (lean)
+    lh, ll = hl(lon_b)["h"], hl(lon_b)["l"]
+    ah, al = hl(asia_b)["h"], hl(asia_b)["l"]
+    if aft and aft["dir"] != 0:
+        bias, src, lean = aft["dir"], "After-London fib", False
+    elif lon["dir"] != 0:
+        bias, src, lean = lon["dir"], "London fib (no clean after-London leg yet)", True
+    else:
+        bias, src, lean = 0, "", True
+
+    # Which session extremes were already taken after London
+    taken = []
+    if aft_b:
+        ahi, alo = max(b["h"] for b in aft_b), min(b["l"] for b in aft_b)
+        for n, v, up in (("London high", lh, 1), ("Asia high", ah, 1), ("London low", ll, -1), ("Asia low", al, -1)):
+            if (up == 1 and ahi > v) or (up == -1 and alo < v):
+                taken.append(n)
+    res["taken"] = taken
+
+    if bias == 1:
+        tg = [("London high", lh), ("Asia high", ah)]
+    elif bias == -1:
+        tg = [("London low", ll), ("Asia low", al)]
+    else:
+        tg = []
+    tg = [(n, v) for n, v in tg if n not in taken and (v - last) * bias > 0]
+    tg.sort(key=lambda x: abs(x[1] - last))   # in the order price will reach them
+    first_target = "London high" if bias == 1 else "London low"
+    res["no_trade"] = bias != 0 and first_target in taken and not tg
+
+    arrow = {1: "▲", -1: "▼", 0: "◆"}
+    res.update(bias=bias, lean=lean, targets=tg,
+               why=(f"{src} points {'UP' if bias == 1 else 'DOWN'}." if bias else
+                    "No clean leg in London or after London — stand aside until one forms."))
+    htf_dirs = [v for v in res["htf"].values() if v]
+    if bias and htf_dirs:
+        agree = sum(1 for v in htf_dirs if v == bias)
+        res["why"] += f" HTF agrees {agree}/{len(htf_dirs)}."
+
+    res["zones"] = confluence_zones(res["legs"], last)
+    res["wickless"] = wickless(h1, now, last)
+    res["eq"] = equal_levels(window(bars, at(y, time(18, 0)), now), last)
+    return res
+
+
 def compute_asia_bias(bars, now: datetime) -> dict:
     """Bias for tonight's Asia window, read from the most recent NY session."""
     ny_days = sorted({b["t"].date() for b in bars
@@ -388,27 +630,73 @@ IMPACT = {"High": "🔴", "Medium": "🟠"}
 
 def morning_text(b: dict, cal, heads, now: datetime, cal_ok: bool = True, heads_ok: bool = True,
                  asia_grade: dict | None = None) -> str:
-    L = [f"🌅 <b>PHANTOM RADAR — MORNING</b> — {now:%a %b %-d}", ""]
+    A = {1: "▲", -1: "▼", 0: "◆"}
+    L = [f"🌅 <b>PHANTOM RADAR — PREMARKET</b> — {now:%a %b %-d}", ""]
     if asia_grade:
         g = asia_grade
         L.append(f"Last night's Asia call ({ARROW[g['bias']]}): " + ("✅ right" if g["right"] else "❌ wrong")
                  + f" ({g['move']:+,.2f} pts 6–9 PM)" + (f", hit {', '.join(g['hit_names'])}" if g["hit_names"] else ""))
         L.append("")
+
+    # 1. HTF
+    h = b.get("htf") or {}
+    if h:
+        L.append("<b>1️⃣ HTF bias</b>  " + "  ".join(f"{k} {A[v]}" for k, v in h.items()))
+        L.append("")
+
+    # 2. Fibs
+    if b.get("legs"):
+        L.append("<b>2️⃣ Fibs</b>  (OTE wick→wick · Manip wick→body)")
+        role = {"Asia": "→ London direction", "London": "→ premarket direction", "After-London": "→ bias"}
+        for leg in b["legs"]:
+            if leg["dir"] == 0:
+                L.append(f"<b>{leg['name']}</b> ◆ no clean leg (H {px(leg['hi'])} / L {px(leg['lo'])})")
+                continue
+            a, z = (leg["lo"], leg["hi"]) if leg["dir"] == 1 else (leg["hi"], leg["lo"])
+            L.append(f"<b>{leg['name']} {A[leg['dir']]}</b> {px(a)} → {px(z)}  {role[leg['name']]}")
+            for f in leg["fibs"]:
+                L.append(f"  {f['kind']}: " + " · ".join(
+                    f"{lab} {px(v)}" + (" ✓" if f"{f['kind']} {lab}" in leg.get("hit", []) else "")
+                    for lab, v in f["ext"]))
+        L.append("✓ = level already reached")
+        L.append("")
+
+    # Bias + targets
     tag = "" if b["bias"] == 0 else (" (confirmed)" if not b["lean"] else " (lean)")
     L.append(f"<b>BIAS: {ARROW[b['bias']]}</b>{tag}")
     L.append(esc(b["why"]))
     if b["targets"]:
         L.append("🎯 Targets: " + " → ".join(f"{n} {px(v)}" for n, v in b["targets"]))
+    if b.get("taken"):
+        L.append("Already taken: " + ", ".join(b["taken"]))
+    if b.get("no_trade"):
+        L.append("⛔ Target side already taken — NO TRADE per checklist.")
+    if b["last"] is not None:
+        L.append(f"Price now: {px(b['last'])}")
 
-    L += ["", "<b>📍 Levels</b>"]
-    for name, key in (("Prev day", "pd"), ("Asia", "asia"), ("London", "lon"), ("Overnight", "on")):
-        s = b.get(key)
-        if s:
-            L.append(f"{name}: H {px(s['h'])} / L {px(s['l'])}")
-    if b["last"] is not None and b["pd"]:
-        mid = (b["pd"]["h"] + b["pd"]["l"]) / 2
-        zone = "PREMIUM (above yesterday's 50%)" if b["last"] > mid else "DISCOUNT (below yesterday's 50%)"
-        L.append(f"Price now: {px(b['last'])} — {zone}")
+    # 3. Limit zones
+    up, dn = b.get("zones", ([], []))
+    if up or dn:
+        L += ["", "<b>3️⃣ Limit zones</b> (2+ confluences)"]
+        for z in up:
+            L.append(f"🔺 {px(z['price'])}  ({esc(', '.join(z['labels']))})")
+        for z in dn:
+            L.append(f"🔻 {px(z['price'])}  ({esc(', '.join(z['labels']))})")
+        L.append("Limit only with 2+ confluences. Market only after structure: "
+                 "level hit → 0.5 → 0.618, or clean wick + fast reversal.")
+
+    # 4. Rules: wickless + equal highs/lows
+    wa, wb = b.get("wickless", ([], []))
+    ea, eb = b.get("eq", ([], []))
+    if wa or wb or ea or eb:
+        L += ["", "<b>4️⃣ Rules</b>"]
+        if wa or wb:
+            L.append("Wickless 1H (targets, keep off your stop): "
+                     + " · ".join([f"▲ {px(v)}" for v in wa] + [f"▼ {px(v)}" for v in wb]))
+        if ea:
+            L.append("Equal highs (launchpad / resistance): " + " · ".join(px(v) for v in ea))
+        if eb:
+            L.append("Equal lows (launchpad / support): " + " · ".join(px(v) for v in eb))
 
     L += ["", "<b>📅 Today's US news (ET)</b>"]
     holiday = [e for e in cal if e["impact"] == "Holiday"]
@@ -588,7 +876,12 @@ def main() -> int:
         asia_grade = None
         try:
             bars = get_bars()
-            bias = compute_bias(bars, now)
+            try:
+                htf = get_htf()
+            except Exception as ex:
+                errors.append(f"htf: {ex}")
+                htf = {}
+            bias = premarket(bars, htf, now)
             a = state.get("asia")
             if a and not a.get("graded") and a["date"] < today:
                 asia_grade = grade_asia(bars, a)
@@ -599,7 +892,7 @@ def main() -> int:
         except Exception as ex:
             errors.append(f"price: {ex}")
             bias = {"bias": 0, "lean": True, "why": "Price data unavailable this morning.",
-                    "targets": [], "pd": None, "on": None, "asia": None, "lon": None, "last": None}
+                    "targets": [], "last": None}
         cal_ok = True
         try:
             cal = get_calendar(now)
