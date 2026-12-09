@@ -1,0 +1,54 @@
+name: Phantom Radar
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"     # every 10 min; the script decides what to send (ET clock)
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Send now: morning, recap or news (blank = normal run)"
+        required: false
+        default: ""
+
+concurrency:
+  group: phantom-brief
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Restore memory (sent headlines, today's bias, hit rate)
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: phantom-state-${{ github.run_id }}
+          restore-keys: phantom-state-
+
+      - name: Run
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "${{ github.event.inputs.force }}" ]; then
+            python phantom_brief.py --force "${{ github.event.inputs.force }}"
+          else
+            python phantom_brief.py
+          fi
+
+      - name: Save memory
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: phantom-state-${{ github.run_id }}
