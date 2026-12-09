@@ -256,7 +256,7 @@ def _translate_many(texts: list[str]) -> list[str]:
         print("translate error:", ex, file=sys.stderr)
         return texts
     # One request for everything (the free service allows ~5 requests/second)
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             joined = tr.translate("\n".join(texts)) or ""
             parts = [p.strip() for p in joined.split("\n")]
@@ -266,14 +266,22 @@ def _translate_many(texts: list[str]) -> list[str]:
         except Exception as ex:
             print("translate error:", ex, file=sys.stderr)
             _t.sleep(2 * (attempt + 1))
-    # Fallback: one at a time, slowly
+    # Backup: MyMemory (free, no key; Google often blocks GitHub's servers)
     out = []
+    try:
+        from deep_translator import MyMemoryTranslator
+        mm = MyMemoryTranslator(source="en-US", target="es-ES")
+    except Exception as ex:
+        print("translate error:", ex, file=sys.stderr)
+        return texts
     for t in texts:
         try:
-            out.append(tr.translate(t) or t)
-        except Exception:
+            r = mm.translate(t[:490])
+            out.append(r if r and "MYMEMORY WARNING" not in r else t)
+        except Exception as ex:
+            print("translate error (mymemory):", ex, file=sys.stderr)
             out.append(t)
-        _t.sleep(0.4)
+        _t.sleep(0.3)
     return out
 
 
