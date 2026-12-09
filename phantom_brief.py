@@ -1,0 +1,489 @@
+"""
+PHANTOM RADAR — free MNQ/NQ Telegram bot
+  • 7:45 AM ET  morning brief: bias (Asia/London session model), key levels,
+                today's US news with times, overnight headlines
+  • all day     breaking-news alerts that move NQ (plus huge crypto news)
+  • 4:30 PM ET  recap: was the morning bias right, running hit rate
+
+Runs every 10 minutes on GitHub Actions. Each run decides what to send from
+the New York clock, so DST and late-starting runs are handled automatically.
+
+Data sources (all free):
+  - Price:     Yahoo Finance NQ=F 5-minute bars (same index as MNQ)
+  - Calendar:  Forex Factory weekly feed (nfs.faireconomy.media)
+  - Headlines: investingLive (formerly ForexLive) RSS
+
+Secrets (GitHub → Settings → Secrets → Actions):
+  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+
+Manual runs:
+  python phantom_brief.py                  # normal scheduled behaviour
+  python phantom_brief.py --force morning  # send the morning brief now
+  python phantom_brief.py --force recap    # send the recap now
+  python phantom_brief.py --force news     # send current matching headlines
+  add --dry-run to print instead of sending to Telegram
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+NY = ZoneInfo("America/New_York")
+
+# ─────────────────────────── settings ───────────────────────────
+SYMBOL = "NQ=F"                 # Yahoo symbol; MNQ tracks the same index
+ASIA = (time(20, 0), time(0, 0))     # 8 PM – midnight ET (same as Phantom Bias)
+LONDON = (time(2, 0), time(5, 0))    # 2 AM – 5 AM ET
+NY_SESSION = (time(9, 30), time(16, 0))
+MORNING_AT = time(7, 45)
+MORNING_UNTIL = time(9, 30)
+RECAP_AT = time(16, 30)
+RECAP_UNTIL = time(18, 0)
+CONSOL_RATIO = 0.35             # |close-open| / range below this = consolidation
+MAX_ALERTS_PER_RUN = 5
+STATE_FILE = Path(os.environ.get("STATE_FILE", "state/state.json"))
+
+FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+FEEDS = [
+    "https://investinglive.com/feed/news/",
+    "https://investinglive.com/feed/centralbank/",
+    "https://investinglive.com/feed/cryptocurrency/",
+]
+UA = {"User-Agent": "Mozilla/5.0 (PhantomBrief; personal use)"}
+
+# ─────────────────────── headline filter ────────────────────────
+# A headline is sent only if it matches one of these groups.
+NQ_PATTERNS = {
+    "Fed": r"\bpowell\b|\bfomc\b|fed chair|fed (?:cuts?|hikes?|holds?|decision)|rate decision|emergency (?:cut|meeting)",
+    "US data": r"\bus (?:cpi|ppi|pce|gdp|retail sales|nonfarm|payrolls|jobless claims|ism|jolts|unemployment)|\bnfp\b|non-?farm",
+    "Trump / policy": r"\btrump\b|\btariffs?\b|white house|executive order|government shutdown|debt ceiling",
+    "Geopolitics": r"\bwar\b|\bmissiles?\b|\binvasion\b|\bnuclear\b|airstrikes?|\btaiwan\b|\biran\b|north korea",
+    "Big tech": r"\bnvidia\b|\bapple\b|\bmicrosoft\b|\bamazon\b|\balphabet\b|\bgoogle\b|\bmeta\b|\btesla\b|\bbroadcom\b|\bnasdaq\b|chip export|export controls?",
+    "Markets": r"us stocks? (?:plunge|tumble|crash|surge|soar)|circuit breaker|trading halt|flash crash|treasury yields? (?:spike|surge|jump|plunge)",
+}
+CRYPTO_WORDS = r"\bbitcoin\b|\bbtc\b|\bether(?:eum)?\b|\bcrypto\b"
+CRYPTO_BIG = r"crash|plunge|plummet|tumble|surge|soar|record|all-time high|\betf\b|\bsec\b|hack|bankrupt|collapse|halt|liquidat|ban\b"
+# Noise that matches the words above but rarely moves NQ
+SKIP_PATTERNS = r"technical analysis|reference rate|option expir|fx option|economic calendar|\bpodcast\b|what'?s on the agenda|\bpreview\b"
+
+
+def classify_headline(title: str) -> str | None:
+    t = title.lower()
+    if re.search(SKIP_PATTERNS, t):
+        return None
+    for tag, pat in NQ_PATTERNS.items():
+        if re.search(pat, t):
+            return tag
+    if re.search(CRYPTO_WORDS, t) and re.search(CRYPTO_BIG, t):
+        return "Crypto"
+    return None
+
+
+# ───────────────────────── helpers ──────────────────────────────
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text())
+        except Exception:
+            pass
+    return {"seen": [], "history": []}
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    state["seen"] = state.get("seen", [])[-500:]
+    state["history"] = state.get("history", [])[-60:]
+    STATE_FILE.write_text(json.dumps(state, indent=1))
+
+
+def esc(s: str) -> str:
+    return html.escape(s, quote=False)
+
+
+def px(v: float | None) -> str:
+    return "—" if v is None else f"{v:,.2f}"
+
+
+def fmt_t(dt: datetime) -> str:
+    return dt.strftime("%-I:%M %p")
+
+
+def send(text: str, dry: bool) -> None:
+    if dry:
+        print("\n" + "=" * 60 + "\n" + text + "\n" + "=" * 60)
+        return
+    import requests
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat = os.environ["TELEGRAM_CHAT_ID"]
+    r = requests.post(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data={"chat_id": chat, "text": text[:4000], "parse_mode": "HTML",
+              "disable_web_page_preview": "true"},
+        timeout=20,
+    )
+    if not r.ok:
+        print("Telegram error:", r.status_code, r.text, file=sys.stderr)
+        r.raise_for_status()
+
+
+def market_open(now: datetime) -> bool:
+    """CME equity futures: Sun 6 PM → Fri 5 PM ET (ignores holidays)."""
+    wd, t = now.weekday(), now.time()
+    if wd == 5:
+        return False
+    if wd == 6:
+        return t >= time(18, 0)
+    if wd == 4:
+        return t < time(17, 0)
+    return True
+
+
+# ───────────────────────── price data ───────────────────────────
+def get_bars():
+    """5-minute NQ bars in New York time as a list of dicts."""
+    import yfinance as yf
+    df = yf.Ticker(SYMBOL).history(period="5d", interval="5m", prepost=True)
+    if df is None or df.empty:
+        raise RuntimeError("No price data from Yahoo")
+    df = df.tz_convert(NY)
+    return [
+        {"t": ts.to_pydatetime(), "o": float(r.Open), "h": float(r.High),
+         "l": float(r.Low), "c": float(r.Close)}
+        for ts, r in df.iterrows()
+    ]
+
+
+def window(bars, start: datetime, end: datetime):
+    return [b for b in bars if start <= b["t"] < end]
+
+
+def hl(bars):
+    if not bars:
+        return None
+    return {"h": max(b["h"] for b in bars), "l": min(b["l"] for b in bars),
+            "o": bars[0]["o"], "c": bars[-1]["c"]}
+
+
+def direction(s) -> int:
+    if not s:
+        return 0
+    rng = s["h"] - s["l"]
+    if rng <= 0 or abs(s["c"] - s["o"]) / rng < CONSOL_RATIO:
+        return 0
+    return 1 if s["c"] > s["o"] else -1
+
+
+def trading_day(dt: datetime) -> date:
+    """Futures day starts 6 PM ET the evening before."""
+    return (dt + timedelta(hours=6)).date()
+
+
+def at(d: date, t: time) -> datetime:
+    return datetime.combine(d, t, NY)
+
+
+def compute_bias(bars, now: datetime) -> dict:
+    today = trading_day(now)
+    days = sorted({trading_day(b["t"]) for b in bars if trading_day(b["t"]) < today})
+    prev = days[-1] if days else None
+
+    pd_ = hl([b for b in bars if trading_day(b["t"]) == prev]) if prev else None
+    on = hl(window(bars, at(today - timedelta(days=1), time(18, 0)), now))
+    asia = hl(window(bars, at(today - timedelta(days=1), ASIA[0]), at(today, ASIA[1])))
+    lon = hl(window(bars, at(today, LONDON[0]), at(today, LONDON[1])))
+    after = window(bars, at(today, LONDON[1]), now)
+    last = bars[-1]["c"] if bars else None
+
+    res = {"date": today.isoformat(), "pd": pd_, "on": on, "asia": asia,
+           "lon": lon, "last": last, "bias": 0, "lean": True,
+           "why": "Not enough overnight data yet.", "targets": []}
+    if not (asia and lon):
+        return res
+
+    took_ah = lon["h"] > asia["h"]
+    took_al = lon["l"] < asia["l"]
+
+    # Core rule: first London extreme taken after 5 AM → bias to the other side
+    first = None
+    for b in after:
+        hi, lo = b["h"] > lon["h"], b["l"] < lon["l"]
+        if hi or lo:
+            first = ("LH" if hi and not lo else "LL" if lo and not hi
+                     else ("LH" if b["c"] < b["o"] else "LL"), b["t"])
+            break
+
+    if first and first[0] == "LH":
+        res.update(bias=-1, lean=False,
+                   why=f"London high was swept at {fmt_t(first[1])} → sellers likely in control.",
+                   targets=[("London low", lon["l"]), ("Asia low", asia["l"])])
+    elif first and first[0] == "LL":
+        res.update(bias=1, lean=False,
+                   why=f"London low was swept at {fmt_t(first[1])} → buyers likely in control.",
+                   targets=[("London high", lon["h"]), ("Asia high", asia["h"])])
+    elif took_ah and took_al:
+        res.update(bias=0, why="London took BOTH Asia high and low (search & destroy). Wait for NY to show its hand.")
+    elif took_ah:
+        if lon["c"] < asia["h"]:
+            res.update(bias=-1, why="London swept the Asia high and closed back below it (rejection).",
+                       targets=[("Asia low", asia["l"])])
+        else:
+            res.update(bias=1, why="London broke the Asia high and held above it (continuation).",
+                       targets=[("London high", lon["h"])])
+    elif took_al:
+        if lon["c"] > asia["l"]:
+            res.update(bias=1, why="London swept the Asia low and closed back above it (rejection).",
+                       targets=[("Asia high", asia["h"])])
+        else:
+            res.update(bias=-1, why="London broke the Asia low and held below it (continuation).",
+                       targets=[("London low", lon["l"])])
+    else:
+        d = direction(lon)
+        if d == 1:
+            res.update(bias=1, why="London stayed inside Asia but pushed up.",
+                       targets=[("Asia high", asia["h"])])
+        elif d == -1:
+            res.update(bias=-1, why="London stayed inside Asia but pushed down.",
+                       targets=[("Asia low", asia["l"])])
+        else:
+            res.update(bias=0, why="London stayed inside Asia and went sideways. Consolidation day — wait for the 9:30 open.")
+
+    # Drop targets price has already reached
+    if last is not None:
+        res["targets"] = [(n, v) for n, v in res["targets"]
+                          if (res["bias"] == 1 and v > last) or (res["bias"] == -1 and v < last)]
+    return res
+
+
+# ───────────────────────── news sources ─────────────────────────
+def get_calendar(now: datetime):
+    import requests
+    r = requests.get(FF_URL, headers=UA, timeout=20)
+    r.raise_for_status()
+    out = []
+    for e in r.json():
+        if e.get("country") != "USD":
+            continue
+        try:
+            dt = datetime.fromisoformat(e["date"]).astimezone(NY)
+        except Exception:
+            continue
+        if dt.date() != now.date():
+            continue
+        out.append({"t": dt, "title": e.get("title", ""), "impact": e.get("impact", ""),
+                    "f": e.get("forecast", ""), "p": e.get("previous", "")})
+    return sorted(out, key=lambda x: x["t"])
+
+
+def get_headlines():
+    import feedparser
+    items, seen_links = [], set()
+    for url in FEEDS:
+        try:
+            feed = feedparser.parse(url, agent=UA["User-Agent"])
+        except Exception as ex:
+            print("feed error", url, ex, file=sys.stderr)
+            continue
+        for e in feed.entries:
+            link = e.get("link") or e.get("id")
+            title = (e.get("title") or "").strip()
+            if not link or not title or link in seen_links:
+                continue
+            seen_links.add(link)
+            ts = e.get("published_parsed") or e.get("updated_parsed")
+            dt = datetime(*ts[:6], tzinfo=ZoneInfo("UTC")).astimezone(NY) if ts else None
+            items.append({"id": link, "title": title, "t": dt, "tag": classify_headline(title)})
+    return items
+
+
+# ───────────────────────── messages ─────────────────────────────
+ARROW = {1: "▲ BULLISH", -1: "▼ BEARISH", 0: "◆ NEUTRAL"}
+IMPACT = {"High": "🔴", "Medium": "🟠"}
+
+
+def morning_text(b: dict, cal, heads, now: datetime, cal_ok: bool = True, heads_ok: bool = True) -> str:
+    L = [f"🌅 <b>PHANTOM RADAR — MORNING</b> — {now:%a %b %-d}", ""]
+    tag = "" if b["bias"] == 0 else (" (confirmed)" if not b["lean"] else " (lean)")
+    L.append(f"<b>BIAS: {ARROW[b['bias']]}</b>{tag}")
+    L.append(esc(b["why"]))
+    if b["targets"]:
+        L.append("🎯 Targets: " + " → ".join(f"{n} {px(v)}" for n, v in b["targets"]))
+
+    L += ["", "<b>📍 Levels</b>"]
+    for name, key in (("Prev day", "pd"), ("Asia", "asia"), ("London", "lon"), ("Overnight", "on")):
+        s = b.get(key)
+        if s:
+            L.append(f"{name}: H {px(s['h'])} / L {px(s['l'])}")
+    if b["last"] is not None and b["pd"]:
+        mid = (b["pd"]["h"] + b["pd"]["l"]) / 2
+        zone = "PREMIUM (above yesterday's 50%)" if b["last"] > mid else "DISCOUNT (below yesterday's 50%)"
+        L.append(f"Price now: {px(b['last'])} — {zone}")
+
+    L += ["", "<b>📅 Today's US news (ET)</b>"]
+    holiday = [e for e in cal if e["impact"] == "Holiday"]
+    important = [e for e in cal if e["impact"] in IMPACT]
+    for e in holiday:
+        L.append(f"🏖 {esc(e['title'])} — expect thin trading or an early close")
+    if important:
+        for e in important:
+            extra = " | ".join(x for x in (f"f {e['f']}" if e["f"] else "", f"p {e['p']}" if e["p"] else "") if x)
+            L.append(f"{IMPACT[e['impact']]} {fmt_t(e['t'])}  {esc(e['title'])}" + (f"  ({esc(extra)})" if extra else ""))
+        danger = [e for e in important if e["impact"] == "High"
+                  and time(8, 0) <= e["t"].time() <= time(11, 30)]
+        if danger:
+            L.append(f"⚠️ High-impact news at {', '.join(fmt_t(e['t']) for e in danger)} — no new trades 10 min before.")
+        if any(re.search(r"fomc|federal funds", e["title"], re.I) for e in important):
+            L.append("🚫 FOMC day — expect chop before 2 PM and a big move after.")
+    elif not cal_ok:
+        L.append("⚠️ Couldn't load the calendar — check Forex Factory before trading.")
+    elif not holiday:
+        L.append("No medium or high-impact US news today.")
+
+    L += ["", "<b>⚡ Overnight headlines</b>"]
+    since = at(trading_day(now) - timedelta(days=1), time(18, 0))
+    hot = [h for h in heads if h["tag"] and h["t"] and h["t"] >= since][:6]
+    L += [f"• [{h['tag']}] {esc(h['title'])}" for h in hot] or (
+        ["Nothing major overnight."] if heads_ok else ["⚠️ Couldn't load headlines."])
+    return "\n".join(L)
+
+
+def recap_text(bars, state: dict, now: datetime) -> tuple[str, dict | None]:
+    today = now.date()
+    s = hl(window(bars, at(today, NY_SESSION[0]), at(today, NY_SESSION[1])))
+    mb = state.get("morning") if state.get("morning", {}).get("date") == today.isoformat() else None
+    L = [f"🌙 <b>PHANTOM RADAR — RECAP</b> — {now:%a %b %-d}", ""]
+    if not s:
+        return "\n".join(L + ["No NY session data today."]), None
+
+    move = s["c"] - s["o"]
+    L.append(f"NY session: open {px(s['o'])} → close {px(s['c'])} ({move:+,.2f} pts)")
+    L.append(f"NY high {px(s['h'])} / low {px(s['l'])}  (range {s['h'] - s['l']:,.2f} pts)")
+
+    rec = None
+    if not mb:
+        L += ["", "No morning bias was recorded today."]
+    else:
+        bias = mb["bias"]
+        L += ["", f"Morning bias: <b>{ARROW[bias]}</b>"]
+        if bias == 0:
+            L.append("Neutral day — no call to grade.")
+        else:
+            right = (bias == 1 and move > 0) or (bias == -1 and move < 0)
+            hit = [n for n, v in mb.get("targets", [])
+                   if (bias == 1 and s["h"] >= v) or (bias == -1 and s["l"] <= v)]
+            L.append("✅ Bias was RIGHT" if right else "❌ Bias was WRONG")
+            if mb.get("targets"):
+                L.append("🎯 Targets hit: " + (", ".join(hit) if hit else "none"))
+            rec = {"date": today.isoformat(), "bias": bias, "right": right, "hit": bool(hit)}
+
+    hist = state.get("history", []) + ([rec] if rec else [])
+    last20 = [h for h in hist if h][-20:]
+    if last20:
+        wins = sum(h["right"] for h in last20)
+        tg = sum(h.get("hit", False) for h in last20)
+        L += ["", f"📊 Last {len(last20)} graded days: bias right {wins}/{len(last20)} "
+                  f"({wins / len(last20):.0%}), a target hit {tg}/{len(last20)}"]
+    return "\n".join(L), rec
+
+
+def alert_text(h: dict) -> str:
+    when = f" ({fmt_t(h['t'])})" if h["t"] else ""
+    return f"🚨 <b>{h['tag']}</b>{when}\n{esc(h['title'])}"
+
+
+# ─────────────────────────── main ───────────────────────────────
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--force", choices=["morning", "recap", "news"])
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    now = datetime.now(NY)
+    state = load_state()
+    today = now.date().isoformat()
+    weekday = now.weekday() < 5
+    errors = []
+
+    if not args.force and not market_open(now):
+        print("Market closed — nothing to do.")
+        save_state(state)  # keep the memory alive between runs
+        return 0
+
+    # Headlines are needed by both the alerts and the morning brief
+    heads = []
+    try:
+        heads = get_headlines()
+    except Exception as ex:
+        errors.append(f"headlines: {ex}")
+    heads_ok = bool(heads)
+
+    # 1) Morning brief
+    want_morning = args.force == "morning" or (
+        not args.force and weekday and MORNING_AT <= now.time() < MORNING_UNTIL
+        and state.get("morning_sent") != today)
+    if want_morning:
+        try:
+            bias = compute_bias(get_bars(), now)
+        except Exception as ex:
+            errors.append(f"price: {ex}")
+            bias = {"bias": 0, "lean": True, "why": "Price data unavailable this morning.",
+                    "targets": [], "pd": None, "on": None, "asia": None, "lon": None, "last": None}
+        cal_ok = True
+        try:
+            cal = get_calendar(now)
+        except Exception as ex:
+            errors.append(f"calendar: {ex}")
+            cal, cal_ok = [], False
+        send(morning_text(bias, cal, heads, now, cal_ok, heads_ok), args.dry_run)
+        state["morning_sent"] = today
+        state["morning"] = {"date": bias.get("date", today), "bias": bias["bias"],
+                            "targets": bias["targets"]}
+
+    # 2) Recap
+    want_recap = args.force == "recap" or (
+        not args.force and weekday and RECAP_AT <= now.time() < RECAP_UNTIL
+        and state.get("recap_sent") != today)
+    if want_recap:
+        try:
+            text, rec = recap_text(get_bars(), state, now)
+            send(text, args.dry_run)
+            if rec and not args.force:
+                state.setdefault("history", []).append(rec)
+        except Exception as ex:
+            errors.append(f"recap: {ex}")
+        state["recap_sent"] = today
+
+    # 3) Breaking-news alerts
+    seen = set(state.get("seen", []))
+    if not heads:
+        pass  # feeds down this run; try again in 10 minutes
+    elif not state.get("initialized") and args.force != "news":
+        # First ever run: remember what's already out there, don't flood the phone
+        state["seen"] = [h["id"] for h in heads]
+        state["initialized"] = True
+        print(f"Initialised with {len(heads)} existing headlines.")
+    else:
+        fresh = [h for h in heads if h["id"] not in seen]
+        to_send = [h for h in fresh if h["tag"]] if args.force != "news" else [h for h in heads if h["tag"]]
+        to_send.sort(key=lambda h: h["t"] or now)
+        for h in to_send[-MAX_ALERTS_PER_RUN:]:
+            send(alert_text(h), args.dry_run)
+        state["seen"] = state.get("seen", []) + [h["id"] for h in fresh]
+        state["initialized"] = True
+
+    if not args.dry_run:
+        save_state(state)
+    for e in errors:
+        print("WARN", e, file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
