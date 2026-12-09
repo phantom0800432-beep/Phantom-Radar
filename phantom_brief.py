@@ -248,13 +248,33 @@ def _translate_many(texts: list[str]) -> list[str]:
     """Machine-translate headline text to Spanish (free Google Translate, no key). Falls back to English."""
     if not texts:
         return []
+    import time as _t
     try:
         from deep_translator import GoogleTranslator
         tr = GoogleTranslator(source="en", target="es")
-        return [tr.translate(t) or t for t in texts]
     except Exception as ex:
         print("translate error:", ex, file=sys.stderr)
         return texts
+    # One request for everything (the free service allows ~5 requests/second)
+    for attempt in range(3):
+        try:
+            joined = tr.translate("\n".join(texts)) or ""
+            parts = [p.strip() for p in joined.split("\n")]
+            if len(parts) == len(texts):
+                return parts
+            break
+        except Exception as ex:
+            print("translate error:", ex, file=sys.stderr)
+            _t.sleep(2 * (attempt + 1))
+    # Fallback: one at a time, slowly
+    out = []
+    for t in texts:
+        try:
+            out.append(tr.translate(t) or t)
+        except Exception:
+            out.append(t)
+        _t.sleep(0.4)
+    return out
 
 
 HEADLINE_LINE = re.compile(r"^(• \[[^\]]+\] )(.+)$")
