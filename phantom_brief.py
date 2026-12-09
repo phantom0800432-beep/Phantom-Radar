@@ -119,6 +119,180 @@ def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=1))
 
 
+# ───────────────────────── Spanish version ─────────────────────────
+# Every message goes out in English, then Spanish, in one post.
+LANGS = [l.strip() for l in os.environ.get("LANGS", "en,es").split(",") if l.strip()]
+
+ES_DAYS = {"Mon": "Lun", "Tue": "Mar", "Wed": "Mié", "Thu": "Jue", "Fri": "Vie", "Sat": "Sáb", "Sun": "Dom"}
+ES_MONTHS = {"Jan": "ene", "Feb": "feb", "Mar": "mar", "Apr": "abr", "May": "may", "Jun": "jun",
+             "Jul": "jul", "Aug": "ago", "Sep": "sep", "Oct": "oct", "Nov": "nov", "Dec": "dic"}
+
+# (regex, replacement) — applied in order, so longer phrases come first
+ES = [
+    # headers
+    (r"PHANTOM RADAR — PREMARKET", "PHANTOM RADAR — PREMERCADO"),
+    (r"PHANTOM RADAR — ASIA", "PHANTOM RADAR — ASIA"),
+    (r"PHANTOM RADAR — RECAP", "PHANTOM RADAR — RESUMEN"),
+    (r"— (Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d+)",
+     lambda m: f"— {ES_DAYS[m[1]]} {m[3]} {ES_MONTHS[m[2]]}"),
+    # sections
+    (r"1️⃣ HTF bias", "1️⃣ Sesgo HTF"),
+    (r"2️⃣ Fibs</b>  \(OTE wick→wick · Manip wick→body\)", "2️⃣ Fibs</b>  (OTE mecha→mecha · Manip mecha→cuerpo)"),
+    (r"3️⃣ Limit zones</b> \(2\+ confluences\)", "3️⃣ Zonas para límite</b> (2+ confluencias)"),
+    (r"4️⃣ Rules", "4️⃣ Reglas"),
+    (r"📍 Levels", "📍 Niveles"),
+    (r"📅 Today's US news \(ET\)", "📅 Noticias de EE. UU. hoy (ET)"),
+    (r"📅 News during Asia \(ET\)", "📅 Noticias durante Asia (ET)"),
+    (r"⚡ Overnight headlines", "⚡ Titulares de la noche"),
+    (r"⚡ Headlines since 9:30 AM", "⚡ Titulares desde las 9:30 AM"),
+    # fibs
+    (r"→ London direction", "→ dirección de Londres"),
+    (r"→ premarket direction", "→ dirección del premercado"),
+    (r"(?<=</b>) → bias|  → bias", "  → sesgo"),
+    (r"no clean leg", "sin tramo claro"),
+    (r"✓ = level already reached", "✓ = nivel ya alcanzado"),
+    (r"After-London fib points UP\.", "El fib post-Londres apunta ARRIBA."),
+    (r"After-London fib points DOWN\.", "El fib post-Londres apunta ABAJO."),
+    (r"London fib \(no clean after-London leg yet\) points UP\.",
+     "El fib de Londres apunta ARRIBA (aún no hay tramo post-Londres claro)."),
+    (r"London fib \(no clean after-London leg yet\) points DOWN\.",
+     "El fib de Londres apunta ABAJO (aún no hay tramo post-Londres claro)."),
+    (r"HTF agrees (\d+)/(\d+)\.", r"El HTF coincide \1/\2."),
+    (r"No clean leg in London or after London — stand aside until one forms\.",
+     "No hay tramo claro en Londres ni después — espera a que se forme uno."),
+    (r"After-London", "Post-Londres"),
+    # bias words
+    (r"ASIA BIAS:", "SESGO ASIA:"),
+    (r"BIAS:", "SESGO:"),
+    (r"BULLISH", "ALCISTA"), (r"BEARISH", "BAJISTA"), (r"NEUTRAL", "NEUTRAL"),
+    (r"\(confirmed\)", "(confirmado)"), (r"\(lean\)", "(inclinación)"),
+    (r"🎯 Targets hit:", "🎯 Objetivos alcanzados:"),
+    (r"🎯 Targets:", "🎯 Objetivos:"),
+    (r"Already taken:", "Ya tomados:"),
+    (r"⛔ Target side already taken — NO TRADE per checklist\.",
+     "⛔ El lado objetivo ya fue tomado — NO OPERAR según la lista."),
+    (r"Price now:", "Precio actual:"),
+    (r"Close:", "Cierre:"),
+    # limit zones / rules
+    (r"Limit only with 2\+ confluences\. Market only after structure: level hit → 0\.5 → 0\.618, or clean wick \+ fast reversal\.",
+     "Límite solo con 2+ confluencias. A mercado solo tras estructura: nivel tocado → 0.5 → 0.618, o mecha limpia + reversión rápida."),
+    (r"Wickless 1H \(targets, keep off your stop\):", "Velas sin mecha 1H (objetivos, lejos de tu stop):"),
+    (r"Equal highs \(launchpad / resistance\):", "Máximos iguales (plataforma / resistencia):"),
+    (r"Equal lows \(launchpad / support\):", "Mínimos iguales (plataforma / soporte):"),
+    # news
+    (r"⚠️ High-impact news at (.+?) — no new trades 10 min before\.",
+     r"⚠️ Noticia de alto impacto a las \1 — no abras operaciones 10 min antes."),
+    (r"🚫 FOMC day — expect chop before 2 PM and a big move after\.",
+     "🚫 Día de FOMC — espera rango antes de las 2 PM y un movimiento fuerte después."),
+    (r" — expect thin trading or an early close", " — poco volumen o cierre temprano"),
+    (r"No medium or high-impact US news today\.", "Hoy no hay noticias de EE. UU. de impacto medio o alto."),
+    (r"No high-impact news during Asia tonight\.", "Esta noche no hay noticias de alto impacto durante Asia."),
+    (r"⚠️ Couldn't load the calendar — check Forex Factory before trading\.",
+     "⚠️ No se pudo cargar el calendario — revisa Forex Factory antes de operar."),
+    (r"⚠️ Couldn't load headlines\.", "⚠️ No se pudieron cargar los titulares."),
+    (r"Nothing major overnight\.", "Nada importante durante la noche."),
+    (r"Nothing major since the open\.", "Nada importante desde la apertura."),
+    # asia brief reasons
+    (r"NY took BOTH the overnight high and low\. Choppy — wait for Asia to break the NY high or low\.",
+     "NY tomó el máximo Y el mínimo nocturno. Mercado errático — espera a que Asia rompa el máximo o mínimo de NY."),
+    (r"NY swept the overnight high and closed back in the lower half of the day \(rejection\)\.",
+     "NY barrió el máximo nocturno y cerró en la mitad inferior del día (rechazo)."),
+    (r"NY swept the overnight low and closed back in the upper half of the day \(rejection\)\.",
+     "NY barrió el mínimo nocturno y cerró en la mitad superior del día (rechazo)."),
+    (r"NY trended up and closed near the day's high \(continuation\)\.",
+     "NY subió en tendencia y cerró cerca del máximo del día (continuación)."),
+    (r"NY trended down and closed near the day's low \(continuation\)\.",
+     "NY bajó en tendencia y cerró cerca del mínimo del día (continuación)."),
+    (r"NY closed mid-range with no clean sweep\. Neutral — wait for Asia to break the NY high or low\.",
+     "NY cerró a mitad de rango sin barrida clara. Neutral — espera a que Asia rompa el máximo o mínimo de NY."),
+    (r"No NY session data found\.", "No hay datos de la sesión de NY."),
+    (r"Price data unavailable this morning\.", "Datos de precio no disponibles esta mañana."),
+    (r"Price data unavailable\.", "Datos de precio no disponibles."),
+    (r"Not enough overnight data yet\.", "Aún no hay suficientes datos de la noche."),
+    # recap
+    (r"NY session: open", "Sesión NY: apertura"), (r"→ close", "→ cierre"),
+    (r"NY high (\S+) / low (\S+)  \(range", r"NY máx \1 / mín \2  (rango"),
+    (r"No NY session data today\.", "Hoy no hay datos de la sesión de NY."),
+    (r"No morning bias was recorded today\.", "Hoy no se registró sesgo de la mañana."),
+    (r"Morning bias:", "Sesgo de la mañana:"),
+    (r"Neutral day — no call to grade\.", "Día neutral — nada que calificar."),
+    (r"✅ Bias was RIGHT", "✅ El sesgo ACERTÓ"), (r"❌ Bias was WRONG", "❌ El sesgo FALLÓ"),
+    (r"📊 NY bias, last (\d+) graded days: right", r"📊 Sesgo NY, últimos \1 días calificados: acertó"),
+    (r"🌏 Asia bias, last (\d+) graded nights: right", r"🌏 Sesgo Asia, últimas \1 noches calificadas: acertó"),
+    (r"a target hit", "objetivo alcanzado"),
+    (r"Last night's Asia call", "Sesgo de Asia de anoche"),
+    (r"✅ right", "✅ acertó"), (r"❌ wrong", "❌ falló"), (r", hit ", ", alcanzó "),
+    (r"pts 6–9 PM", "pts 6–9 PM"),
+    # level names (after full sentences, so sentences above match first)
+    (r"Overnight \(pre-NY\)", "Nocturno (antes de NY)"),
+    (r"NY session:", "Sesión NY:"),
+    (r"Prev day high", "Máx. día anterior"), (r"Prev day low", "Mín. día anterior"),
+    (r"Prev day", "Día anterior"),
+    (r"London high", "Máx. Londres"), (r"London low", "Mín. Londres"),
+    (r"Asia high", "Máx. Asia"), (r"Asia low", "Mín. Asia"),
+    (r"NY high", "Máx. NY"), (r"NY low", "Mín. NY"),
+    (r"\bLondon\b", "Londres"),
+    (r"PREMIUM \(above today's 50%\)", "PREMIUM (sobre el 50% de hoy)"),
+    (r"DISCOUNT \(below today's 50%\)", "DESCUENTO (bajo el 50% de hoy)"),
+    # alert tags
+    (r"\[US data\]|<b>US data</b>", lambda m: m[0].replace("US data", "Datos EE. UU.")),
+    (r"\[Trump / policy\]|<b>Trump / policy</b>", lambda m: m[0].replace("Trump / policy", "Trump / política")),
+    (r"\[Geopolitics\]|<b>Geopolitics</b>", lambda m: m[0].replace("Geopolitics", "Geopolítica")),
+    (r"\[Big tech\]|<b>Big tech</b>", lambda m: m[0].replace("Big tech", "Grandes tecnológicas")),
+    (r"\[Markets\]|<b>Markets</b>", lambda m: m[0].replace("Markets", "Mercados")),
+    (r"\[Crypto\]|<b>Crypto</b>", lambda m: m[0].replace("Crypto", "Cripto")),
+]
+
+
+def _translate_many(texts: list[str]) -> list[str]:
+    """Machine-translate headline text to Spanish (free Google Translate, no key). Falls back to English."""
+    if not texts:
+        return []
+    try:
+        from deep_translator import GoogleTranslator
+        tr = GoogleTranslator(source="en", target="es")
+        return [tr.translate(t) or t for t in texts]
+    except Exception as ex:
+        print("translate error:", ex, file=sys.stderr)
+        return texts
+
+
+HEADLINE_LINE = re.compile(r"^(• \[[^\]]+\] )(.+)$")
+
+
+def to_spanish(text: str) -> str:
+    lines = text.split("\n")
+    # headlines: "• [Tag] Title" lines, and the body line of an alert
+    idx, raw = [], []
+    for i, ln in enumerate(lines):
+        m = HEADLINE_LINE.match(ln)
+        if m:
+            idx.append(i); raw.append(html.unescape(m[2]))
+        elif i == 1 and lines[0].startswith("🚨"):
+            idx.append(i); raw.append(html.unescape(ln))
+    out = _translate_many(raw)
+    for i, t in zip(idx, out):
+        m = HEADLINE_LINE.match(lines[i])
+        lines[i] = (m[1] + esc(t)) if m else esc(t)
+    es = "\n".join(lines)
+    for pat, rep in ES:
+        es = re.sub(pat, rep, es)
+    return es
+
+
+def bilingual(text: str) -> list[str]:
+    """Return the message(s) to post: English + Spanish in one post when it fits."""
+    parts = []
+    if "en" in LANGS:
+        parts.append(text)
+    if "es" in LANGS:
+        parts.append(to_spanish(text))
+    if len(parts) == 1:
+        return parts
+    joined = parts[0] + "\n\n━━━━━━━━━━━━\n🇪🇸 <b>ESPAÑOL</b>\n\n" + parts[1]
+    return [joined] if len(joined) <= 4000 else [parts[0], "🇪🇸 <b>ESPAÑOL</b>\n\n" + parts[1]]
+
+
 def esc(s: str) -> str:
     return html.escape(s, quote=False)
 
@@ -132,6 +306,11 @@ def fmt_t(dt: datetime) -> str:
 
 
 def send(text: str, dry: bool) -> None:
+    for msg in bilingual(text):
+        _send_one(msg, dry)
+
+
+def _send_one(text: str, dry: bool) -> None:
     if dry:
         print("\n" + "=" * 60 + "\n" + text + "\n" + "=" * 60)
         return
