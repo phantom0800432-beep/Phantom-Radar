@@ -135,6 +135,33 @@ ES = [
     (r"PHANTOM RADAR — RECAP", "PHANTOM RADAR — RESUMEN"),
     (r"— (Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d+)",
      lambda m: f"— {ES_DAYS[m[1]]} {m[3]} {ES_MONTHS[m[2]]}"),
+    # news reaction
+    (r"📰 <b>NEWS REACTION</b>", "📰 <b>REACCIÓN A LA NOTICIA</b>"),
+    (r"⚠️ <b>PROVISIONAL</b> — high-impact news at (.+?)\. Wait for the release; the reaction gets posted ~10 min after\.",
+     r"⚠️ <b>PROVISIONAL</b> — noticia de alto impacto a las \1. Espera el dato; la reacción se publica ~10 min después."),
+    (r"Actual (\S+) vs (\S+) expected", r"Dato \1 vs \2 esperado"),
+    (r"Forecast was (.+?) — actual number not found in the headlines yet\.",
+     r"Se esperaba \1 — aún no aparece el dato real en los titulares."),
+    (r"HOTTER than expected", "MÁS ALTA de lo esperado"), (r"COOLER than expected", "MÁS BAJA de lo esperado"),
+    (r"STRONGER than expected", "MÁS FUERTE de lo esperado"), (r"WEAKER than expected", "MÁS DÉBIL de lo esperado"),
+    (r"HIGHER than expected", "MÁS ALTO de lo esperado"), (r"LOWER than expected", "MÁS BAJO de lo esperado"),
+    (r"IN LINE</b> with expectations", "EN LÍNEA</b> con lo esperado"),
+    (r"Usually: hot inflation usually pressures NQ ▼", "Normalmente: inflación alta presiona al NQ ▼"),
+    (r"Usually: cool inflation usually supports NQ ▲", "Normalmente: inflación baja apoya al NQ ▲"),
+    (r"Usually: strong jobs → higher yields, usually pressures NQ ▼", "Normalmente: empleo fuerte → rendimientos más altos, presiona al NQ ▼"),
+    (r"Usually: weak jobs → rate-cut hopes, often supports NQ ▲", "Normalmente: empleo débil → esperanza de recortes, suele apoyar al NQ ▲"),
+    (r"Usually: rising unemployment → rate-cut hopes, often supports NQ ▲", "Normalmente: más desempleo → esperanza de recortes, suele apoyar al NQ ▲"),
+    (r"Usually: falling unemployment → higher yields, often pressures NQ ▼", "Normalmente: menos desempleo → rendimientos más altos, suele presionar al NQ ▼"),
+    (r"Usually: more claims → softer labor market, often supports NQ ▲", "Normalmente: más solicitudes → mercado laboral más flojo, suele apoyar al NQ ▲"),
+    (r"Usually: fewer claims → firm labor market, often pressures NQ ▼", "Normalmente: menos solicitudes → mercado laboral firme, suele presionar al NQ ▼"),
+    (r"Usually: mixed for NQ — watch the first 5-min candle", "Normalmente: efecto mixto en el NQ — mira la primera vela de 5 min"),
+    (r"MNQ first 5 min:", "MNQ primeros 5 min:"), (r" — no clear reaction", " — sin reacción clara"),
+    (r"✅ News move AGREES with the premarket bias", "✅ El movimiento de la noticia COINCIDE con el sesgo de premercado"),
+    (r"⚠️ News move went AGAINST the premarket bias (\(.+?\))\. Wait for new structure before trusting the bias\.",
+     r"⚠️ El movimiento de la noticia fue EN CONTRA del sesgo de premercado \1. Espera nueva estructura antes de confiar en el sesgo."),
+    (r"Premarket bias (\(.+?\)) still stands — the news didn't move price much\.",
+     r"El sesgo de premercado \1 sigue en pie — la noticia no movió mucho el precio."),
+    (r"\[Headline\]", "[Titular]"),
     # preview warnings
     (r"⚠️ <b>PREVIEW — NY is still open\.</b> This call can change until the 4:00 PM close\. The real Asia brief posts at 5:45 PM\.",
      "⚠️ <b>VISTA PREVIA — NY sigue abierto.</b> Este sesgo puede cambiar hasta el cierre de las 4:00 PM. El informe real de Asia se publica a las 5:45 PM."),
@@ -841,6 +868,153 @@ def get_headlines():
     return items
 
 
+# ───────────────────────── news reaction ─────────────────────────
+# Which headline words belong to which calendar event, and how NQ usually takes a surprise.
+EVENT_KINDS = [
+    # (calendar title regex, headline regex, kind)
+    (r"\bCPI\b", r"\bCPI\b", "inflation"),
+    (r"\bPPI\b", r"\bPPI\b", "inflation"),
+    (r"\bPCE\b", r"\bPCE\b", "inflation"),
+    (r"Non-Farm|NFP|Payrolls", r"non-?farm|payrolls|\bNFP\b", "jobs"),
+    (r"ADP", r"\bADP\b", "jobs"),
+    (r"Unemployment Rate", r"unemployment rate", "unemployment"),
+    (r"Unemployment Claims|Jobless", r"jobless claims|initial claims", "claims"),
+    (r"Retail Sales", r"retail sales", "growth"),
+    (r"GDP", r"\bGDP\b", "growth"),
+    (r"ISM", r"\bISM\b", "growth"),
+    (r"FOMC|Federal Funds|Fed Chair|Powell", r"\bFOMC\b|\bFed\b|Powell|rate decision", "fed"),
+]
+USUAL = {
+    "inflation": {1: ("HOTTER than expected", "hot inflation usually pressures NQ ▼"),
+                  -1: ("COOLER than expected", "cool inflation usually supports NQ ▲")},
+    "jobs": {1: ("STRONGER than expected", "strong jobs → higher yields, usually pressures NQ ▼"),
+             -1: ("WEAKER than expected", "weak jobs → rate-cut hopes, often supports NQ ▲")},
+    "unemployment": {1: ("HIGHER than expected", "rising unemployment → rate-cut hopes, often supports NQ ▲"),
+                     -1: ("LOWER than expected", "falling unemployment → higher yields, often pressures NQ ▼")},
+    "claims": {1: ("HIGHER than expected", "more claims → softer labor market, often supports NQ ▲"),
+               -1: ("LOWER than expected", "fewer claims → firm labor market, often pressures NQ ▼")},
+    "growth": {1: ("STRONGER than expected", "mixed for NQ — watch the first 5-min candle"),
+               -1: ("WEAKER than expected", "mixed for NQ — watch the first 5-min candle")},
+}
+VS = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*(%|[kKmMbB])?\s*(?:vs\.?|versus)\s*([-+]?\d+(?:\.\d+)?)\s*(%|[kKmMbB])?\s*(?:exp|est|expected|forecast)",
+                re.I)
+REACT_AFTER = 10     # minutes after the release before posting
+REACT_GIVEUP = 60    # stop trying this long after the release
+REACT_MIN_MOVE = 15  # NQ points; smaller first-5-min moves count as "no clear reaction"
+
+
+def get_bars_1m():
+    import yfinance as yf
+    df = yf.Ticker(SYMBOL).history(period="1d", interval="1m", prepost=True)
+    if df is None or df.empty:
+        return []
+    df = df.tz_convert(NY)
+    return [{"t": ts.to_pydatetime(), "o": float(r.Open), "h": float(r.High),
+             "l": float(r.Low), "c": float(r.Close)} for ts, r in df.iterrows()]
+
+
+def event_kind(title: str):
+    for cal_re, head_re, kind in EVENT_KINDS:
+        if re.search(cal_re, title, re.I):
+            return kind, head_re
+    return None, None
+
+
+def find_release_headline(ev: dict, heads):
+    kind, head_re = event_kind(ev["title"])
+    if not head_re:
+        return None
+    lo, hi = ev["t"] - timedelta(minutes=3), ev["t"] + timedelta(minutes=30)
+    cands = [h for h in heads if h.get("t") and lo <= h["t"] <= hi and re.search(head_re, h["title"], re.I)]
+    cands.sort(key=lambda h: (0 if VS.search(h["title"]) else 1, h["t"]))
+    return cands[0] if cands else None
+
+
+def news_reaction(ev: dict, heads, bars1m, morning: dict | None) -> str | None:
+    """Build the post-release message, or None if price data isn't there yet."""
+    t0 = ev["t"]
+    w = [b for b in bars1m if t0 <= b["t"] < t0 + timedelta(minutes=5)]
+    if len(w) < 4:
+        return None
+    move = w[-1]["c"] - w[0]["o"]
+    rng_hi, rng_lo = max(b["h"] for b in w), min(b["l"] for b in w)
+    d = 0 if abs(move) < REACT_MIN_MOVE else (1 if move > 0 else -1)
+
+    kind, _ = event_kind(ev["title"])
+    L = [f"📰 <b>NEWS REACTION</b> — {esc(ev['title'])} ({fmt_t(t0)})", ""]
+    h = find_release_headline(ev, heads)
+    surprise = None
+    if h:
+        L.append(f"• [Headline] {esc(h['title'])}")
+        m = VS.search(h["title"])
+        if m:
+            a, e = float(m[1]), float(m[3])
+            if a != e:
+                surprise = 1 if a > e else -1
+            L.append(f"Actual {m[1]}{m[2] or ''} vs {m[3]}{m[4] or ''} expected")
+    elif ev.get("f"):
+        L.append(f"Forecast was {esc(ev['f'])} — actual number not found in the headlines yet.")
+    if surprise is not None and kind in USUAL:
+        label, usual = USUAL[kind][surprise]
+        L.append(f"→ <b>{label}</b>. Usually: {usual}")
+    elif surprise is None and h and VS.search(h["title"]):
+        L.append("→ <b>IN LINE</b> with expectations.")
+
+    arrow = {1: "▲", -1: "▼", 0: "◆"}[d]
+    L.append(f"MNQ first 5 min: {arrow} {move:+,.2f} pts (H {px(rng_hi)} / L {px(rng_lo)})"
+             + ("" if d else " — no clear reaction"))
+    mb = (morning or {}).get("bias", 0)
+    if mb and d:
+        if d == mb:
+            L.append(f"✅ News move AGREES with the premarket bias ({ARROW[mb]}).")
+        else:
+            L.append(f"⚠️ News move went AGAINST the premarket bias ({ARROW[mb]}). "
+                     "Wait for new structure before trusting the bias.")
+    elif mb:
+        L.append(f"Premarket bias ({ARROW[mb]}) still stands — the news didn't move price much.")
+    return "\n".join(L)
+
+
+def check_news_reactions(state: dict, now: datetime, heads, args, errors) -> None:
+    today = now.date().isoformat()
+    # calendar: fetch at most once an hour (Forex Factory asks for light use)
+    c = state.get("cal_cache") or {}
+    if c.get("date") != today or now.timestamp() - c.get("fetched", 0) > 3600:
+        try:
+            evs = get_calendar(now)
+            state["cal_cache"] = {"date": today, "fetched": now.timestamp(),
+                                  "events": [{**e, "t": e["t"].isoformat()} for e in evs]}
+        except Exception as ex:
+            errors.append(f"calendar: {ex}")
+    evs = [{**e, "t": datetime.fromisoformat(e["t"])} for e in (state.get("cal_cache") or {}).get("events", [])]
+    done = set(state.get("reacted", []))
+    due = [e for e in evs if e["impact"] == "High"
+           and e["t"] + timedelta(minutes=REACT_AFTER) <= now < e["t"] + timedelta(minutes=REACT_GIVEUP)
+           and f"{e['t'].isoformat()}|{e['title']}" not in done]
+    if not due:
+        return
+    try:
+        bars = get_bars_1m()
+    except Exception as ex:
+        errors.append(f"1m price: {ex}")
+        return
+    morning = state.get("morning") if (state.get("morning") or {}).get("date") == today else None
+    # events released at the same minute are reported together (e.g. CPI m/m and y/y)
+    by_time = {}
+    for e in due:
+        by_time.setdefault(e["t"], []).append(e)
+    for t0, group in by_time.items():
+        msg = news_reaction(group[0], heads, bars, morning)
+        if msg is None:
+            continue  # price data not in yet — try again next check
+        if len(group) > 1:
+            msg = msg.replace(f"— {esc(group[0]['title'])} ", "— " + esc(" / ".join(g["title"] for g in group)) + " ", 1)
+        send(msg, args.dry_run)
+        for e in group:
+            done.add(f"{e['t'].isoformat()}|{e['title']}")
+    state["reacted"] = sorted(done)[-50:]
+
+
 # ───────────────────────── messages ─────────────────────────────
 ARROW = {1: "▲ BULLISH", -1: "▼ BEARISH", 0: "◆ NEUTRAL"}
 IMPACT = {"High": "🔴", "Medium": "🟠"}
@@ -885,6 +1059,11 @@ def morning_text(b: dict, cal, heads, now: datetime, cal_ok: bool = True, heads_
     tag = "" if b["bias"] == 0 else (" (confirmed)" if not b["lean"] else " (lean)")
     L.append(f"<b>BIAS: {ARROW[b['bias']]}</b>{tag}")
     L.append(esc(b["why"]))
+    big = [e for e in cal if e["impact"] == "High" and time(8, 0) <= e["t"].time() <= NY_SESSION[1]]
+    if big:
+        L.append("⚠️ <b>PROVISIONAL</b> — high-impact news at "
+                 + ", ".join(f"{fmt_t(e['t'])} ({esc(e['title'])})" for e in big)
+                 + ". Wait for the release; the reaction gets posted ~10 min after.")
     if b["targets"]:
         L.append("🎯 Targets: " + " → ".join(f"{n} {px(v)}" for n, v in b["targets"]))
     if b.get("taken"):
@@ -1157,6 +1336,10 @@ def run_once(args, state: dict) -> None:
         except Exception as ex:
             errors.append(f"recap: {ex}")
         state["recap_sent"] = today
+
+    # 2b) Reaction to high-impact US releases
+    if weekday and not args.force:
+        check_news_reactions(state, now, heads, args, errors)
 
     # 3) Breaking-news alerts
     seen = set(state.get("seen", []))
