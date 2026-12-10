@@ -1040,10 +1040,29 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--force", choices=["morning", "recap", "news", "asia"])
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--loop", type=float, default=0,
+                    help="keep running for this many minutes, checking every --every minutes")
+    ap.add_argument("--every", type=float, default=2)
     args = ap.parse_args()
 
-    now = datetime.now(NY)
+    import time as _t
     state = load_state()
+    end = _t.time() + args.loop * 60
+    while True:
+        try:
+            run_once(args, state)
+        except Exception as ex:
+            print("run error:", ex, file=sys.stderr)
+        if not args.dry_run:
+            save_state(state)
+        if args.force or _t.time() + args.every * 60 > end:
+            break
+        _t.sleep(args.every * 60)
+    return 0
+
+
+def run_once(args, state: dict) -> None:
+    now = datetime.now(NY)
     today = now.date().isoformat()
     weekday = now.weekday() < 5
     errors = []
@@ -1079,9 +1098,7 @@ def main() -> int:
             state["asia"] = {"date": today, "bias": ab["bias"], "targets": ab["targets"], "graded": False}
 
     if not args.force and not market_open(now):
-        print("Market closed — nothing to do.")
-        save_state(state)  # keep the memory alive between runs
-        return 0
+        return
 
     # Headlines are needed by both the alerts and the morning brief
     heads = []
@@ -1159,11 +1176,8 @@ def main() -> int:
         state["seen"] = state.get("seen", []) + [h["id"] for h in fresh]
         state["initialized"] = True
 
-    if not args.dry_run:
-        save_state(state)
     for e in errors:
-        print("WARN", e, file=sys.stderr)
-    return 0
+        print(f"WARN {now:%H:%M}", e, file=sys.stderr)
 
 
 if __name__ == "__main__":

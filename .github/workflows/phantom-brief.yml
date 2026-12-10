@@ -2,7 +2,9 @@ name: Phantom Radar
 
 on:
   schedule:
-    - cron: "*/10 * * * *"     # every 10 min; the script decides what to send (ET clock)
+    # Each scheduled run stays alive ~5.5 h and checks every 2 min, so GitHub's
+    # late starts don't matter. A new run is queued every hour to take over.
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -11,13 +13,14 @@ on:
         default: ""
 
 concurrency:
-  group: phantom-brief
+  # scheduled runs take turns; manual test runs go straight through
+  group: ${{ (github.event.inputs.force == '' || github.event.inputs.force == null) && 'phantom-loop' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
@@ -43,7 +46,7 @@ jobs:
           if [ -n "${{ github.event.inputs.force }}" ]; then
             python phantom_brief.py --force "${{ github.event.inputs.force }}"
           else
-            python phantom_brief.py
+            python phantom_brief.py --loop 330 --every 2
           fi
 
       - name: Save memory
